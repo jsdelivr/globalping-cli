@@ -156,12 +156,15 @@ func (r *InfinitePingRun) updateTable(round *pingRound, m *globalping.Measuremen
 			stats = NewMeasurementStats()
 		}
 
-		if result.Result.Status == globalping.TestStatusFailed || result.Result.Status == globalping.TestStatusOffline {
+		switch {
+		case countsAgainstTarget(&result.Result):
 			if missing := r.packets - stats.Sent; missing > 0 {
 				stats.Sent += missing
 				stats.Lost += missing
 				stats.Loss = float64(stats.Lost) / float64(stats.Sent) * 100
 			}
+		case result.Result.Status == globalping.TestStatusFailed || result.Result.Status == globalping.TestStatusOffline:
+			stats = NewMeasurementStats()
 		}
 
 		round.stats[i] = stats
@@ -194,6 +197,12 @@ func (r *InfinitePingRun) updateTable(round *pingRound, m *globalping.Measuremen
 			statusMessage: statusMessage,
 		}
 	}
+}
+
+func countsAgainstTarget(result *globalping.ProbeResult) bool {
+	return result.Status == globalping.TestStatusFailed &&
+		result.FailureSource != globalping.FailureSourceInternal &&
+		result.FailureSource != globalping.FailureSourceResolver
 }
 
 func (r *InfinitePingRun) updatePackets(round *pingRound, m *globalping.Measurement, output *InfinitePingOutput) {

@@ -314,67 +314,136 @@ func Test_OutputInfinite_Table_AllFailedWithPacketStatsTerminates(t *testing.T) 
 	assert.Nil(t, run.completed)
 }
 
-func Test_OutputInfinite_FailedProbeCountsPartialRoundAndRestoresAggregate(t *testing.T) {
-	first := createPingMeasurement_MultipleProbes(measurementID1)
-	first.Results = first.Results[:2]
-	first.ProbesCount = len(first.Results)
-	ctx := createDefaultContext("ping")
-	ctx.Infinite = true
-	ctx.Packets = 16
-	w := new(bytes.Buffer)
-	printer := NewPrinter(nil, w, w)
-	printer.DisableStyling()
-	run := newPingTestRun(ctx, nil)
-	viewer := NewViewer(ctx, printer)
+func Test_OutputInfinite_FailedOrOfflineRoundCountsOnlyTargetFailures(t *testing.T) {
+	partialStats := json.RawMessage(`{"min":null,"avg":null,"max":null,"total":0,"rcv":0,"drop":0,"loss":0}`)
+	partialTimings := json.RawMessage(`[{"rtt":5},{"rtt":7}]`)
 
-	_, err := outputPing(viewer, run, ctx, first)
-	require.NoError(t, err)
-	assert.True(t, ctx.Table)
-	second := createPingMeasurement_MultipleProbes(measurementID2)
-	second.Results = second.Results[:2]
-	second.ProbesCount = len(second.Results)
-	second.Results[1].Result.Status = globalping.TestStatusFailed
-	second.Results[1].Result.FailureSource = globalping.FailureSourceTarget
-	second.Results[1].Result.RawOutput = "probe failed"
-	second.Results[1].Result.StatsRaw = json.RawMessage(`{"min":null,"avg":null,"max":null,"total":0,"rcv":0,"drop":0,"loss":0}`)
-	second.Results[1].Result.TimingsRaw = json.RawMessage(`[{"rtt":5},{"rtt":7}]`)
-	run.Add(measurementID2, defaultCurrentTime)
-
-	failedOutput, err := outputPing(viewer, run, ctx, second)
-	require.NoError(t, err)
-	assert.Contains(t, failedOutput, "--- Target error ---")
-	assert.Equal(t, 17, run.completed[1].Sent)
-	assert.Equal(t, 3, run.completed[1].Rcv)
-	assert.Equal(t, 14, run.completed[1].Lost)
-	assert.InDelta(t, (5.457+5+7)/3, run.completed[1].Avg, 0.0001)
-	assert.InDelta(t, 29.778849+25+49, run.completed[1].Tsum2, 0.0001)
-
-	thirdMeasurementID := "3sZfUs3cnzGz1I20"
-	third := createPingMeasurement_MultipleProbes(thirdMeasurementID)
-	third.Results = third.Results[:2]
-	third.ProbesCount = len(third.Results)
-	run.Add(thirdMeasurementID, defaultCurrentTime)
-
-	finishedResult := third.Results[1].Result
-	third.Status = globalping.MeasurementStatusInProgress
-	third.Results[1].Result = globalping.ProbeResult{Status: globalping.TestStatusInProgress}
-
-	for range 2 {
-		pendingOutput, pendingErr := outputPing(viewer, run, ctx, third)
-		require.NoError(t, pendingErr)
-		assert.Contains(t, pendingOutput, "--- Target error ---")
-		assert.Equal(t, 17, run.completed[1].Sent)
-		assert.Equal(t, 3, run.completed[1].Rcv)
+	type expectation struct {
+		sent        int
+		rcv         int
+		lost        int
+		avg         float64
+		tsum2       float64
+		restoredRow string
 	}
 
-	third.Status = globalping.MeasurementStatusFinished
-	third.Results[1].Result = finishedResult
+	counted := expectation{sent: 17, rcv: 3, lost: 14, avg: (5.457 + 5 + 7) / 3, tsum2: 29.778849 + 25 + 49, restoredRow: "|   18 |  77.78%"}
+	excluded := expectation{sent: 1, rcv: 1, avg: 5.457, tsum2: 29.778849, restoredRow: "|    2 |   0.00%"}
 
-	restoredOutput, err := outputPing(viewer, run, ctx, third)
-	require.NoError(t, err)
-	assert.NotContains(t, restoredOutput, "Target error")
-	assert.Contains(t, restoredOutput, "|   18 |  77.78%")
-	assert.Equal(t, 18, run.completed[1].Sent)
+	for _, test := range []struct {
+		name          string
+		status        globalping.TestStatus
+		failureSource globalping.FailureSource
+		stats         json.RawMessage
+		timings       json.RawMessage
+		label         string
+		expected      expectation
+	}{
+		{
+			name:          "target",
+			status:        globalping.TestStatusFailed,
+			failureSource: globalping.FailureSourceTarget,
+			stats:         partialStats,
+			timings:       partialTimings,
+			label:         "Target error",
+			expected:      counted,
+		},
+		{
+			name:     "missing source",
+			status:   globalping.TestStatusFailed,
+			stats:    partialStats,
+			timings:  partialTimings,
+			label:    "Error",
+			expected: counted,
+		},
+		{
+			name:          "resolver",
+			status:        globalping.TestStatusFailed,
+			failureSource: globalping.FailureSourceResolver,
+			stats:         partialStats,
+			timings:       partialTimings,
+			label:         "Resolver error",
+			expected:      excluded,
+		},
+		{
+			name:          "internal",
+			status:        globalping.TestStatusFailed,
+			failureSource: globalping.FailureSourceInternal,
+			stats:         partialStats,
+			timings:       partialTimings,
+			label:         "Internal error",
+			expected:      excluded,
+		},
+		{
+			name:     "offline",
+			status:   globalping.TestStatusOffline,
+			label:    "Probe offline",
+			expected: excluded,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first := createPingMeasurement_MultipleProbes(measurementID1)
+			first.Results = first.Results[:2]
+			first.ProbesCount = len(first.Results)
+			ctx := createDefaultContext("ping")
+			ctx.Infinite = true
+			ctx.Packets = 16
+			w := new(bytes.Buffer)
+			printer := NewPrinter(nil, w, w)
+			printer.DisableStyling()
+			run := newPingTestRun(ctx, nil)
+			viewer := NewViewer(ctx, printer)
+
+			_, err := outputPing(viewer, run, ctx, first)
+			require.NoError(t, err)
+			assert.True(t, ctx.Table)
+			second := createPingMeasurement_MultipleProbes(measurementID2)
+			second.Results = second.Results[:2]
+			second.ProbesCount = len(second.Results)
+			second.Results[1].Result.Status = test.status
+			second.Results[1].Result.FailureSource = test.failureSource
+			second.Results[1].Result.RawOutput = "probe failed"
+			second.Results[1].Result.StatsRaw = test.stats
+			second.Results[1].Result.TimingsRaw = test.timings
+			run.Add(measurementID2, defaultCurrentTime)
+
+			failedOutput, err := outputPing(viewer, run, ctx, second)
+			require.NoError(t, err)
+			assert.Contains(t, failedOutput, "--- "+test.label+" ---")
+			assert.Equal(t, test.expected.sent, run.completed[1].Sent)
+			assert.Equal(t, test.expected.rcv, run.completed[1].Rcv)
+			assert.Equal(t, test.expected.lost, run.completed[1].Lost)
+			assert.InDelta(t, test.expected.avg, run.completed[1].Avg, 0.0001)
+			assert.InDelta(t, test.expected.tsum2, run.completed[1].Tsum2, 0.0001)
+
+			thirdMeasurementID := "3sZfUs3cnzGz1I20"
+			third := createPingMeasurement_MultipleProbes(thirdMeasurementID)
+			third.Results = third.Results[:2]
+			third.ProbesCount = len(third.Results)
+			run.Add(thirdMeasurementID, defaultCurrentTime)
+
+			finishedResult := third.Results[1].Result
+			third.Status = globalping.MeasurementStatusInProgress
+			third.Results[1].Result = globalping.ProbeResult{Status: globalping.TestStatusInProgress}
+
+			for range 2 {
+				pendingOutput, pendingErr := outputPing(viewer, run, ctx, third)
+				require.NoError(t, pendingErr)
+				assert.Contains(t, pendingOutput, "--- "+test.label+" ---")
+				assert.Equal(t, test.expected.sent, run.completed[1].Sent)
+				assert.Equal(t, test.expected.rcv, run.completed[1].Rcv)
+			}
+
+			third.Status = globalping.MeasurementStatusFinished
+			third.Results[1].Result = finishedResult
+
+			restoredOutput, err := outputPing(viewer, run, ctx, third)
+			require.NoError(t, err)
+			assert.NotContains(t, restoredOutput, test.label)
+			assert.Contains(t, restoredOutput, test.expected.restoredRow)
+			assert.Equal(t, test.expected.sent+1, run.completed[1].Sent)
+		})
+	}
 }
 
 func Test_OutputInfinite_MultipleProbesShowsFailedAndOfflineStatusRows(t *testing.T) {
@@ -404,10 +473,12 @@ func Test_OutputInfinite_MultipleProbesShowsFailedAndOfflineStatusRows(t *testin
 	assert.Contains(t, output, "--- Probe offline ---")
 	assert.NotContains(t, output, "internal details")
 	assert.NotContains(t, output, "offline details")
-	assert.Equal(t, 16, run.completed[1].Sent)
-	assert.Equal(t, 16, run.completed[1].Lost)
-	assert.Equal(t, 16, run.completed[2].Sent)
-	assert.Equal(t, 16, run.completed[2].Lost)
+	assert.Equal(t, 0, run.completed[1].Sent)
+	assert.Equal(t, 0, run.completed[1].Rcv)
+	assert.Equal(t, 0, run.completed[1].Lost)
+	assert.Equal(t, 0, run.completed[2].Sent)
+	assert.Equal(t, 0, run.completed[2].Rcv)
+	assert.Equal(t, 0, run.completed[2].Lost)
 }
 
 func Test_OutputInfinite_MultipleProbes_MultipleCalls(t *testing.T) {
